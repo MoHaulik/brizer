@@ -1,0 +1,690 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <title>AR Breathing Meadow</title>
+    <style>
+        body { 
+            margin: 0; 
+            overflow: hidden; 
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, 'Open Sans', 'Helvetica Neue', sans-serif;
+            background: #000; /* Fallback, but AR will override */
+        }
+        canvas { display: block; width: 100%; height: 100%; }
+        
+        #start-button {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100vh;
+            font-size: 20vw; /* Scales with screen */
+            background: linear-gradient(135deg, rgba(80, 120, 255, 0.8), rgba(120, 100, 255, 0.9));
+            color: white;
+            border: none;
+            cursor: pointer;
+            transition: all 0.3s ease;
+            text-shadow: 0 4px 8px rgba(0,0,0,0.3);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            box-shadow: 0 0 60px rgba(80, 120, 255, 0.4);
+            z-index: 10;
+        }
+        
+        #start-button:hover {
+            background: linear-gradient(135deg, rgba(80, 120, 255, 0.9), rgba(120, 100, 255, 1.0));
+            box-shadow: 0 0 100px rgba(80, 120, 255, 0.6);
+        }
+
+        #start-button span {
+            font-size: 6vw;
+            margin-top: -2vw;
+            font-weight: 300;
+        }
+
+        .webxr-hidden {
+            display: none !important;
+        }
+    </style>
+</head>
+<body>
+    <button id="start-button">
+        🌬️
+        <span>Begin</span>
+    </button>
+    
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://cdn.jsdelivr.net/npm/three@0.179.1/build/three.module.js",
+                "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.179.1/examples/jsm/"
+            }
+        }
+    </script>
+    <script type="module">
+        import * as THREE from 'three';
+        import { XRControllerModelFactory } from 'three/addons/webxr/XRControllerModelFactory.js';
+
+        let scene, camera, renderer, sun; // Added sun to global scope
+        let grassInstances, flowerInstances;
+        let controllers = [];
+        let xrSession = null;
+        let tempMatrix = new THREE.Matrix4();
+        let clock = new THREE.Clock();
+        
+        let skyMat, groundMat;
+
+        // --- Breathing ---
+        let breathingStarted = false;
+        let sessionStartTime = 0;
+        let rhythmicBreathFactor = 0.5; 
+        const boxTiming = 4; // 4-4-4-4 seconds
+        const cycleDuration = boxTiming * 4; // inhale + hold + exhale + hold
+
+        // --- Clap to exit ---
+        let clapStartTime = 0;
+        let isClapDetected = false;
+        const CLAP_HOLD_DURATION = 2000;
+        const CLAP_DISTANCE_THRESHOLD = 0.15;
+
+
+        // Initialize scene
+        function init() {
+            // Scene
+            scene = new THREE.Scene();
+            
+            // Camera
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 200);
+            camera.position.set(0, 1.6, 0); // Start at center (this is fallback for non-XR)
+
+            // Renderer
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true }); // Alpha true for AR
+            renderer.setClearColor(0x000000, 0); // Set to transparent
+            renderer.setPixelRatio(window.devicePixelRatio);
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.shadowMap.enabled = true;
+            renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+            renderer.xr.enabled = true;
+            renderer.outputColorSpace = THREE.SRGBColorSpace;
+            document.body.appendChild(renderer.domElement);
+
+            // --- Softer, warmer lighting ---
+            const ambientLight = new THREE.AmbientLight(0x404040, 1.5); 
+            scene.add(ambientLight);
+
+            sun = new THREE.DirectionalLight(0xfff8e1, 2.0); // Warmer color
+            sun.position.set(50, 100, 30);
+            sun.castShadow = true;
+            sun.shadow.mapSize.width = 2048;
+            sun.shadow.mapSize.height = 2048;
+            sun.shadow.camera.near = 0.5;
+            sun.shadow.camera.far = 200;
+            scene.add(sun);
+
+            // --- Procedural content ---
+            createSky();
+            if (skyMat) {
+                // Use .copy() for vector uniforms
+                skyMat.uniforms.uSunPosition.value.copy(sun.position);
+            }
+            
+            createGround();
+            createGrass();
+            createFlowers();
+
+            // Event listeners
+            window.addEventListener('resize', onWindowResize);
+            document.getElementById('start-button').addEventListener('click', startXR);
+        }
+
+        // ======================  Start XR  ======================
+        async function startXR(){
+            if(!navigator.xr){ alert('WebXR not supported'); return; }
+            const supported = await navigator.xr.isSessionSupported('immersive-ar');
+            if(!supported){ alert('AR session not supported'); return; }
+
+            const session = await navigator.xr.requestSession('immersive-ar',{
+                requiredFeatures: ['local-floor'], 
+                optionalFeatures: ['dom-overlay', 'light-estimation'],
+                domOverlay: { root: document.body }
+            });
+            
+            session.addEventListener('end', onSessionEnd);
+            onSessionStarted(session);
+        }
+
+        // ==========================  onSessionStarted  =========================
+        function onSessionStarted(session){
+            xrSession = session;
+            renderer.xr.setReferenceSpaceType('local-floor'); 
+            renderer.xr.setSession(session);
+
+            document.getElementById('start-button').classList.add('webxr-hidden');
+
+            setupControllers();
+
+            breathingStarted = true;
+            sessionStartTime = clock.getElapsedTime();
+
+            renderer.setAnimationLoop(render);
+        }
+
+        function setupControllers() {
+            const controllerModelFactory = new XRControllerModelFactory();
+
+            for (let i = 0; i < 2; i++) {
+                const controller = renderer.xr.getController(i);
+                scene.add(controller);
+                controllers.push(controller);
+
+                const grip = renderer.xr.getControllerGrip(i);
+                grip.add(controllerModelFactory.createControllerModel(grip));
+                scene.add(grip);
+            }
+        }
+
+        function checkClapToExit() {
+            if (!xrSession || controllers.length < 2) return;
+            
+            const controller1 = controllers[0];
+            const controller2 = controllers[1];
+            
+            if (!controller1.visible || !controller2.visible) {
+                isClapDetected = false;
+                clapStartTime = 0;
+                return;
+            }
+            
+            const distance = controller1.position.distanceTo(controller2.position);
+            
+            if (distance <= CLAP_DISTANCE_THRESHOLD) {
+                if (!isClapDetected) {
+                    isClapDetected = true;
+                    clapStartTime = Date.now();
+                } else {
+                    const holdDuration = Date.now() - clapStartTime;
+                    if (holdDuration >= CLAP_HOLD_DURATION) {
+                        endSession();
+                        return;
+                    }
+                }
+            } else {
+                isClapDetected = false;
+                clapStartTime = 0;
+            }
+        }
+
+        /* Function to gracefully end the session */
+        function endSession() {
+            if (xrSession) {
+                xrSession.end();
+            }
+        }
+
+        function onSessionEnd() {
+            breathingStarted = false;
+            xrSession = null;
+            controllers = [];
+            
+            document.getElementById('start-button').classList.remove('webxr-hidden');
+            renderer.setAnimationLoop(null);
+        }
+
+        // --- Simplex Noise GLSL function ---
+        const noiseFunction = `
+            vec3 mod289(vec3 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+            vec4 mod289(vec4 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+            vec4 permute(vec4 x) { return mod289(((x*34.0)+1.0)*x); }
+            vec4 taylorInvSqrt(vec4 r) { return 1.79284291400159 - 0.85373472095314 * r; }
+            vec3 fade(vec3 t) { return t*t*t*(t*(t*6.0-15.0)+10.0); }
+
+            float snoise(vec3 v) {
+                const vec2  C = vec2(1.0/6.0, 1.0/3.0);
+                const vec4  D = vec4(0.0, 0.5, 1.0, 2.0);
+                vec3 i  = floor(v + dot(v, C.yyy));
+                vec3 x0 = v - i + dot(i, C.xxx);
+                vec3 g = step(x0.yzx, x0.xyz);
+                vec3 l = 1.0 - g;
+                vec3 i1 = min(g.xyz, l.zxy);
+                vec3 i2 = max(g.xyz, l.zxy);
+                vec3 x1 = x0 - i1 + C.xxx;
+                vec3 x2 = x0 - i2 + C.yyy;
+                vec3 x3 = x0 - D.yyy;
+                i = mod289(i);
+                vec4 p = permute(permute(permute(
+                            i.z + vec4(0.0, i1.z, i2.z, 1.0))
+                        + i.y + vec4(0.0, i1.y, i2.y, 1.0))
+                        + i.x + vec4(0.0, i1.x, i2.x, 1.0));
+                float n_ = 0.142857142857;
+                vec3  ns = n_ * D.wyz - D.xzx;
+                vec4 j = p - 49.0 * floor(p * ns.z * ns.z);
+                vec4 x_ = floor(j * ns.z);
+                vec4 y_ = floor(j - 7.0 * x_);
+                vec4 x = x_ * ns.x + ns.yyyy;
+                vec4 y = y_ * ns.x + ns.yyyy;
+                vec4 h = 1.0 - abs(x) - abs(y);
+                vec4 b0 = vec4(x.xy, y.xy);
+                vec4 b1 = vec4(x.zw, y.zw);
+                vec4 s0 = floor(b0)*2.0 + 1.0;
+                vec4 s1 = floor(b1)*2.0 + 1.0;
+                vec4 sh = -step(h, vec4(0.0));
+                vec4 a0 = b0.xzyw + s0.xzyw * sh.xxyy;
+                vec4 a1 = b1.xzyw + s1.xzyw * sh.zzww;
+                vec3 p0 = vec3(a0.xy, h.x);
+                vec3 p1 = vec3(a0.zw, h.y);
+                vec3 p2 = vec3(a1.xy, h.z);
+                vec3 p3 = vec3(a1.zw, h.w);
+                vec4 norm = taylorInvSqrt(vec4(dot(p0,p0), dot(p1,p1), dot(p2,p2), dot(p3,p3)));
+                p0 *= norm.x;
+                p1 *= norm.y;
+                p2 *= norm.z;
+                p3 *= norm.w;
+                vec4 m = max(0.6 - vec4(dot(x0,x0), dot(x1,x1), dot(x2,x2), dot(x3,x3)), 0.0);
+                m = m * m;
+                return 42.0 * dot(m*m, vec4(dot(p0,x0), dot(p1,x1), dot(p2,x2), dot(p3,x3)));
+            }
+        `;
+
+
+        // --- Upgraded Sky Shader ---
+        function createSky() {
+            const skyGeo = new THREE.SphereGeometry(150, 32, 15);
+            skyMat = new THREE.ShaderMaterial({
+                uniforms: {
+                    uSunPosition: { value: new THREE.Vector3() }
+                },
+                vertexShader: `
+                    varying vec3 vWorldPosition;
+                    void main() {
+                        vec4 worldPosition = modelMatrix * vec4(position, 1.0);
+                        vWorldPosition = worldPosition.xyz;
+                        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+                    }
+                `,
+                fragmentShader: `
+                    varying vec3 vWorldPosition;
+                    uniform vec3 uSunPosition;
+                    void main() {
+                        vec3 viewDir = normalize(vWorldPosition);
+                        float h = viewDir.y;
+                        
+                        // Softer, richer colors
+                        vec3 skyTop = vec3(0.2, 0.5, 0.9);
+                        // POLISH: Lighter horizon color to blend better
+                        vec3 skyHorizon = vec3(0.7, 0.8, 0.9);
+                        
+                        vec3 color = mix(skyHorizon, skyTop, max(pow(max(h, 0.0), 0.4), 0.0));
+
+                        // Soft sun disk
+                        float sunDist = distance(viewDir, normalize(uSunPosition));
+                        float sun = 1.0 - smoothstep(0.0, 0.02, sunDist);
+                        color = mix(color, vec3(1.0, 0.95, 0.8), sun * 0.5); // Additive sun glow
+
+                        // POLISH: More transparent to blend with AR world
+                        gl_FragColor = vec4(color, 0.7); 
+                    }
+                `,
+                side: THREE.BackSide,
+                transparent: true // Enable transparency
+            });
+            const sky = new THREE.Mesh(skyGeo, skyMat);
+            sky.position.y = -20;
+            scene.add(sky);
+        }
+
+        // --- Upgraded Ground with Shader ---
+        function createGround() {
+            // More segments for smoother noise
+            const groundGeo = new THREE.PlaneGeometry(100, 100, 100, 100); 
+            
+            groundMat = new THREE.ShaderMaterial({
+                uniforms: {
+                    uTime: { value: 0 }
+                },
+                vertexShader: `
+                    ${noiseFunction} // Include noise function
+                    uniform float uTime;
+                    varying float vNoise;
+                    void main() {
+                        vec3 pos = position;
+                        
+                        // Add gentle, rolling hills with noise
+                        float noise = snoise(vec3(pos.x * 0.02, pos.y * 0.02, uTime * 0.03)) * 0.5;
+                        noise += snoise(vec3(pos.x * 0.1, pos.y * 0.1, uTime * 0.05)) * 0.2;
+                        pos.z = noise;
+                        vNoise = noise;
+                        
+                        gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+                    }
+                `,
+                fragmentShader: `
+                    varying float vNoise;
+                    void main() {
+                        // Use noise to vary ground color
+                        vec3 color1 = vec3(0.4, 0.7, 0.3);
+                        vec3 color2 = vec3(0.5, 0.8, 0.35);
+                        vec3 color = mix(color1, color2, vNoise * 0.5 + 0.5);
+                        gl_FragColor = vec4(color, 1.0);
+                    }
+                `,
+                side: THREE.DoubleSide
+            });
+
+            const ground = new THREE.Mesh(groundGeo, groundMat);
+            ground.rotation.x = -Math.PI / 2;
+            ground.receiveShadow = true;
+            scene.add(ground);
+        }
+
+        // --- POLISH: Heavily Upgraded Grass Shader ---
+        function createGrass() {
+            const grassBlade = new THREE.PlaneGeometry(0.1, 0.5);
+            grassBlade.translate(0, 0.25, 0);
+            const grassMat = new THREE.ShaderMaterial({
+                uniforms: {
+                    uTime: { value: 0 },
+                    uBreathFactor: { value: 0.5 }, // Start at neutral
+                    uSunPosition: { value: new THREE.Vector3() },
+                    uCameraPosition: { value: new THREE.Vector3() }
+                },
+                vertexShader: `
+                    ${noiseFunction} // Include noise function
+                    uniform float uTime;
+                    uniform float uBreathFactor; // 0.5 = neutral, 1.0 = inhale, 0.0 = exhale
+                    uniform vec3 uCameraPosition;
+                    varying vec2 vUv;
+                    varying vec3 vWorldPos;
+                    varying float vNoise;
+                    varying float vDistToCam;
+                    void main() {
+                        vUv = uv;
+                        vec4 worldPos = modelMatrix * instanceMatrix * vec4(position, 1.0);
+                        vWorldPos = worldPos.xyz;
+                        
+                        // POLISH: Calculate XZ distance to camera for fading
+                        vDistToCam = length(vWorldPos.xz - uCameraPosition.xz);
+
+                        // POLISH: Calculate noise for color variation in frag shader
+                        vNoise = snoise(vec3(worldPos.x * 1.5, worldPos.z * 1.5, uTime * 0.2)) * 0.5 + 0.5;
+
+                        // Wind
+                        float wind = sin(uTime * 2.0 + worldPos.x * 0.5) * 0.05 * vUv.y;
+                        worldPos.x += wind;
+
+                        // --- BREATHING (ENHANCED) ---
+                        vec2 dirFromCenter = normalize(worldPos.xz);
+                        float movementFactor = (uBreathFactor - 0.5) * -2.0; 
+                        float dist = length(worldPos.xz);
+                        
+                        float breathMove = movementFactor * (dist * 0.6); 
+                        
+                        worldPos.xz += dirFromCenter * breathMove * vUv.y; 
+
+                        gl_Position = projectionMatrix * viewMatrix * worldPos;
+                    }
+                `,
+                fragmentShader: `
+                    uniform vec3 uSunPosition;
+                    uniform float uTime;
+                    varying vec2 vUv;
+                    varying vec3 vWorldPos;
+                    varying float vNoise;
+                    varying float vDistToCam;
+                    void main() {
+                        // POLISH: Richer base color with tip gradient
+                        vec3 tipColor = vec3(0.6, 0.9, 0.4);
+                        vec3 baseColor = vec3(0.3, 0.6, 0.2);
+                        vec3 grassColor = mix(baseColor, tipColor, vUv.y);
+                        
+                        // POLISH: Add subtle variation across the field using noise
+                        grassColor = mix(grassColor, vec3(0.4, 0.7, 0.25), vNoise);
+
+                        // POLISH: Add simple lighting
+                        float wind = sin(uTime * 2.0 + vWorldPos.x * 0.5) * 0.1;
+                        vec3 simpleNormal = normalize(vec3(wind, 1.0, 0.0));
+                        vec3 sunDir = normalize(uSunPosition - vWorldPos);
+                        // Add ambient and clamp diffuse
+                        float light = 0.4 + max(0.0, dot(simpleNormal, sunDir)) * 0.6; 
+                        grassColor *= light;
+
+                        // Alpha mask for tapered blade shape
+                        float taper = pow(vUv.y, 0.3); // Taper top
+                        // POLISH: Sharper blade edges, less "blurry"
+                        float blade = 1.0 - smoothstep(0.3, 0.5, abs(vUv.x - 0.5));
+                        float alpha = taper * blade;
+
+                        // POLISH: Horizon Fade-out (Drastically reduced range)
+                        // Start fading at 6m, fully faded at 8m
+                        float fadeDistStart = 6.0;
+                        float fadeDistEnd = 8.0;
+                        float fade = 1.0 - smoothstep(fadeDistStart, fadeDistEnd, vDistToCam);
+                        alpha *= fade;
+
+                        if (alpha < 0.01) discard; // Hard cutoff for performance
+
+                        gl_FragColor = vec4(grassColor, alpha);
+                    }
+                `,
+                side: THREE.DoubleSide,
+                transparent: true // Required for alpha masking
+            });
+
+            // POLISH: Drastically reduced count and radius
+            const grassCount = 5000; 
+            const radius = 8.0; // POLISH: Max radius for grass
+            grassInstances = new THREE.InstancedMesh(grassBlade, grassMat, grassCount);
+            
+            for (let i = 0; i < grassCount; i++) {
+                // POLISH: Place in a circle with even distribution
+                const r = Math.sqrt(Math.random()) * radius; 
+                const theta = Math.random() * Math.PI * 2;
+                const x = Math.cos(theta) * r;
+                const z = Math.sin(theta) * r;
+                
+                if (r < 1.0) continue; // Keep center clear
+                
+                // Get height from ground noise (simplified)
+                const y = (Math.sin(x * 0.02) * Math.cos(z * 0.02)) * 0.5 + (Math.sin(x * 0.1) * Math.cos(z * 0.1)) * 0.2;
+                
+                const scale = 0.8 + Math.random() * 0.6;
+                const rotation = Math.random() * Math.PI * 2;
+                
+                tempMatrix.makeRotationY(rotation);
+                tempMatrix.setPosition(x, y, z);
+                tempMatrix.scale(new THREE.Vector3(scale, scale, scale));
+                grassInstances.setMatrixAt(i, tempMatrix);
+            }
+            
+            grassInstances.castShadow = true;
+            grassInstances.receiveShadow = true;
+            scene.add(grassInstances);
+        }
+
+        // --- POLISH: Upgraded Flower Shader ---
+        function createFlowers() {
+            const flowerGeo = new THREE.PlaneGeometry(0.15, 0.5);
+            flowerGeo.translate(0, 0.25, 0); 
+            const flowerMat = new THREE.ShaderMaterial({
+                uniforms: {
+                    uTime: { value: 0 },
+                    uSunPosition: { value: new THREE.Vector3() } // POLISH: Add sun uniform
+                },
+                vertexShader: `
+                    uniform float uTime;
+                    varying vec2 vUv;
+                    varying vec3 vWorldPos;
+                    void main() {
+                        vUv = uv;
+                        vec4 worldPos = modelMatrix * instanceMatrix * vec4(position, 1.0);
+                        vWorldPos = worldPos.xyz;
+                        
+                        // Gentler sway
+                        float sway = sin(uTime * 1.0 + worldPos.x) * 0.02 * vUv.y;
+                        worldPos.x += sway;
+
+                        gl_Position = projectionMatrix * viewMatrix * worldPos;
+                    }
+                `,
+                fragmentShader: `
+                    uniform vec3 uSunPosition; // POLISH: Add sun uniform
+                    varying vec2 vUv;
+                    varying vec3 vWorldPos;
+                    void main() {
+                        // --- Stem ---
+                        // POLISH: Sharper stem
+                        float stemX = smoothstep(0.45, 0.47, vUv.x) - smoothstep(0.53, 0.55, vUv.x);
+                        float stemY = smoothstep(0.0, 0.1, vUv.y) - smoothstep(0.68, 0.7, vUv.y);
+                        float stem = stemX * stemY;
+                        
+                        // --- Flower Head ---
+                        vec2 headUv = vec2(vUv.x - 0.5, (vUv.y - 0.7) / 0.3 - 0.5);
+                        float headDist = length(headUv);
+                        
+                        // POLISH: Create 5-petal shape instead of a circle
+                        float angle = atan(headUv.y, headUv.x);
+                        float petalShape = cos(angle * 5.0) * 0.15 + 0.85; // 5 petals, 15% indent
+                        float petalDist = headDist / petalShape;
+
+                        float head = 1.0 - smoothstep(0.45, 0.5, petalDist);
+                        float center = 1.0 - smoothstep(0.15, 0.2, petalDist);
+
+                        // --- Colors ---
+                        vec3 stemColor = vec3(0.3, 0.6, 0.2);
+                        vec3 centerColor = vec3(1.0, 0.8, 0.2);
+                        
+                        vec3 petalColors[3];
+                        petalColors[0] = vec3(0.9, 0.7, 1.0); // Lavender
+                        petalColors[1] = vec3(1.0, 0.9, 0.6); // Soft Yellow
+                        petalColors[2] = vec3(1.0, 0.75, 0.8); // Soft Pink
+
+                        float hash = sin(vWorldPos.x * 10.0) * 0.5 + 0.5;
+                        int idx = int(mod(hash * 3.0, 3.0));
+                        vec3 petalColor = petalColors[idx];
+
+                        // --- Composite ---
+                        vec3 color = mix(vec3(0.0), stemColor, stem);
+                        color = mix(color, petalColor, head);
+                        color = mix(color, centerColor, center);
+
+                        // Calculate final alpha
+                        float alpha = max(stem, head);
+
+                        // POLISH: Add simple lighting
+                        vec3 simpleNormal = normalize(vec3(0.0, 0.7, 0.7)); // Fake a 45-degree upward normal
+                        vec3 sunDir = normalize(uSunPosition - vWorldPos);
+                        float light = 0.5 + max(0.0, dot(simpleNormal, sunDir)) * 0.5; // Ambient + Diffuse
+                        color *= light;
+
+                        if (alpha < 0.01) discard;
+                        
+                        gl_FragColor = vec4(color, alpha);
+                    }
+                `,
+                side: THREE.DoubleSide,
+                transparent: true
+            });
+
+            // POLISH: Drastically reduced count and radius
+            const flowerCount = 200; 
+            const radius = 7.0; // POLISH: Max radius, slightly less than grass
+            flowerInstances = new THREE.InstancedMesh(flowerGeo, flowerMat, flowerCount);
+            
+            for (let i = 0; i < flowerCount; i++) {
+                // POLISH: Place in a circle with even distribution
+                const r = Math.sqrt(Math.random()) * radius;
+                const theta = Math.random() * Math.PI * 2;
+                const x = Math.cos(theta) * r;
+                const z = Math.sin(theta) * r;
+                
+                if (r < 2.25) continue; // Keep center clear
+                
+                // Get height from ground noise (simplified)
+                const y = (Math.sin(x * 0.02) * Math.cos(z * 0.02)) * 0.5 + (Math.sin(x * 0.1) * Math.cos(z * 0.1)) * 0.2;
+                
+                const scale = 0.8 + Math.random() * 0.4;
+                const rotation = Math.random() * Math.PI * 2;
+                
+                tempMatrix.makeRotationY(rotation);
+                tempMatrix.setPosition(x, y, z);
+                tempMatrix.scale(new THREE.Vector3(scale, scale, scale));
+                flowerInstances.setMatrixAt(i, tempMatrix);
+            }
+            
+            scene.add(flowerInstances);
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        function render() {
+            const time = clock.getElapsedTime();
+
+            if (!breathingStarted) {
+                renderer.render(scene, camera);
+                return;
+            }
+
+            // Check for clap-to-exit
+            checkClapToExit();
+
+            // --- Box breathing cycle ---
+            const elapsed = time - sessionStartTime;
+            const t = elapsed % cycleDuration;
+            
+            if(t < boxTiming) { 
+                // Phase 1: Inhale (0-4s)
+                const phaseT = t / boxTiming;
+                rhythmicBreathFactor = 0.5 + phaseT * 0.5;
+            }
+            else if(t < boxTiming * 2) { 
+                // Phase 2: Hold Inhale (4-8s)
+                const phaseT = (t - boxTiming) / boxTiming;
+                rhythmicBreathFactor = 1.0 - phaseT * 0.5;
+            }
+            else if(t < boxTiming * 3) {
+                // Phase 3: Exhale (8-12s)
+                const phaseT = (t - boxTiming * 2) / boxTiming;
+                rhythmicBreathFactor = 0.5 - phaseT * 0.5;
+            } else { 
+                // Phase 4: Hold Exhale (12-16s)
+                const phaseT = (t - boxTiming * 3) / boxTiming;
+                rhythmicBreathFactor = 0.0 + phaseT * 0.5;
+            }
+
+            // Update grass
+            if (grassInstances) {
+                grassInstances.material.uniforms.uTime.value = time;
+                grassInstances.material.uniforms.uBreathFactor.value = rhythmicBreathFactor;
+                // POLISH: Update sun and camera positions for shader
+                grassInstances.material.uniforms.uSunPosition.value.copy(sun.position);
+                grassInstances.material.uniforms.uCameraPosition.value.copy(camera.position);
+            }
+
+            // Update flowers
+            if (flowerInstances) {
+                flowerInstances.material.uniforms.uTime.value = time;
+                // POLISH: Update sun position for shader
+                flowerInstances.material.uniforms.uSunPosition.value.copy(sun.position);
+            }
+
+            // Update ground
+            if (groundMat) {
+                groundMat.uniforms.uTime.value = time;
+            }
+
+            renderer.render(scene, camera);
+        }
+
+        // Start
+        init();
+    </script>
+</body>
+</html>
